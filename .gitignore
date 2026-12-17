@@ -62,3 +62,7 @@ cmd/geth/geth
 cmd/rlpdump/rlpdump
 cmd/workload/workload
 cmd/keeper/keeper
+
+# KRON local devnet runtime data & secrets (never commit)
+kron/data/
+kron/secrets/

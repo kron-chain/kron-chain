@@ -1,0 +1,149 @@
+name: kron-devnet
+
+x-logging-default: &logging-default
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+x-validator-common: &validator-common
+  image: ${KRON_GETH_IMAGE:-kron-geth:dev}
+  user: "${KRON_UID:-1000}:${KRON_GID:-1000}"
+  restart: unless-stopped
+  stop_grace_period: 60s
+  logging: *logging-default
+  networks:
+    kron_consensus_net:
+  cpus: 2.0
+  # Production validator VM is 2C4G; cap verifies comfortable headroom.
+  mem_limit: 3584m
+  entrypoint: ["/bin/sh", "-ec"]
+  command:
+    - |
+      ADDR="$$(cat /secrets/address.txt)"
+      exec /usr/local/bin/geth \
+        --config=/data/config.toml \
+        --datadir=/data \
+        --networkid=${KRON_CHAIN_ID:-89601} \
+        --state.scheme=path \
+        --gcmode=full \
+        --syncmode=full \
+        --cache=${KRON_GETH_CACHE:-256} \
+        --nodiscover \
+        --maxpeers=10 \
+        --port=30303 \
+        --mine \
+        --vote \
+        --unlock="$$ADDR" \
+        --miner.etherbase="$$ADDR" \
+        --password=/secrets/password.txt \
+        --blspassword=/secrets/blspassword.txt \
+        --miner.gasprice=1000000000 \
+        --txpool.pricelimit=1000000000 \
+        --verbosity=3
+
+services:
+  validator-1:
+    <<: *validator-common
+    container_name: kron-validator-1
+    networks:
+      kron_consensus_net:
+        ipv4_address: 172.28.10.11
+    volumes:
+      - ./data/devnet/validator-1:/data
+      - ./secrets/devnet/validator-1:/secrets:ro
+
+  validator-2:
+    <<: *validator-common
+    container_name: kron-validator-2
+    networks:
+      kron_consensus_net:
+        ipv4_address: 172.28.10.12
+    volumes:
+      - ./data/devnet/validator-2:/data
+      - ./secrets/devnet/validator-2:/secrets:ro
+
+  validator-3:
+    <<: *validator-common
+    container_name: kron-validator-3
+    networks:
+      kron_consensus_net:
+        ipv4_address: 172.28.10.13
+    volumes:
+      - ./data/devnet/validator-3:/data
+      - ./secrets/devnet/validator-3:/secrets:ro
+
+  # 4th server (4C8G) Archive RPC:
+  # - Loopback-only ports (127.0.0.1:18545/18546) & kron_service_net serve external Blockscout project.
+  # - Aligns gasprice & txpool floor with validators and retains full log history (--history.logs=0).
+  archive-rpc:
+    image: ${KRON_GETH_IMAGE:-kron-geth:dev}
+    container_name: kron-archive-rpc
+    user: "${KRON_UID:-1000}:${KRON_GID:-1000}"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging: *logging-default
+    networks:
+      kron_consensus_net:
+        ipv4_address: 172.28.10.14
+      kron_service_net:
+    ports:
+      - "127.0.0.1:18545:8545"
+      - "127.0.0.1:18546:8546"
+    mem_limit: 1800m
+    volumes:
+      - ./data/devnet/archive-rpc:/data
+    command:
+      - --config=/data/config.toml
+      - --datadir=/data
+      - --networkid=${KRON_CHAIN_ID:-89601}
+      - --state.scheme=hash
+      - --gcmode=archive
+      - --history.logs=0
+      - --syncmode=full
+      - --cache=${KRON_GETH_CACHE:-256}
+      - --nodiscover
+      - --maxpeers=10
+      - --port=30303
+      - --miner.gasprice=1000000000
+      - --txpool.pricelimit=1000000000
+      - --rpc.batch-request-limit=20
+      - --http
+      - --http.addr=0.0.0.0
+      - --http.port=8545
+      - --http.vhosts=*
+      - --http.api=eth,net,web3,debug,trace,txpool
+      - --ws
+      - --ws.addr=0.0.0.0
+      - --ws.port=8546
+      - --ws.origins=*
+      - --ws.api=eth,net,web3
+      - --verbosity=3
+
+  # Public-safe JSON-RPC gateway: rate-limited eth_/net_/web3_ whitelist only.
+  rpc-gateway:
+    image: nginx:1.27-alpine
+    container_name: kron-rpc-gateway
+    restart: unless-stopped
+    logging: *logging-default
+    depends_on:
+      - archive-rpc
+    networks:
+      - kron_service_net
+    ports:
+      - "127.0.0.1:8545:8545"
+    mem_limit: 128m
+    volumes:
+      - ./nginx/rpc-gateway.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/rpc_filter.js:/etc/nginx/njs/rpc_filter.js:ro
+
+networks:
+  kron_consensus_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+  kron_service_net:
+    name: kron_service_net
+    driver: bridge

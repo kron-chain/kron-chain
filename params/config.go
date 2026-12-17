@@ -23,6 +23,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	cmath "github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/params/forks"
 )
 
@@ -799,10 +800,17 @@ func (c CliqueConfig) String() string {
 
 // ParliaConfig is the consensus engine configs for proof-of-staked-authority based sealing.
 type ParliaConfig struct {
+	Period      uint64                 `json:"period,omitempty"`      // Block interval in seconds (overrides default 3s when > 0)
+	Epoch       uint64                 `json:"epoch,omitempty"`       // Epoch length in blocks (overrides default 200 when > 0)
+	PurePoA     bool                   `json:"purePoA,omitempty"`     // Skip BSC PoSA system contracts; keep snapshot validators+BLS across epochs
+	BlockReward *cmath.HexOrDecimal256 `json:"blockReward,omitempty"` // Fixed native block reward in wei minted to header.Coinbase
 }
 
 // String implements the stringer interface, returning the consensus engine details.
 func (b *ParliaConfig) String() string {
+	if b != nil && b.PurePoA {
+		return fmt.Sprintf("parlia(purePoA, period: %ds, epoch: %d)", b.Period, b.Epoch)
+	}
 	return "parlia"
 }
 

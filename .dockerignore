@@ -1,5 +1,10 @@
+.git
 **/*_test.go
+!consensus/parlia/*_test.go
+!params/*_test.go
 
 build/_workspace
 build/_bin
 tests/testdata
+kron/data
+kron/secrets
