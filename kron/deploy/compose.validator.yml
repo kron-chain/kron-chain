@@ -1,0 +1,46 @@
+name: kron-validator
+
+services:
+  validator:
+    image: ${KRON_IMAGE_REPO:-ghcr.io/kron-chain/kron-geth}:${KRON_IMAGE_TAG:-kron-v1.8.2}
+    container_name: kron-validator
+    user: "1000:1000"
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 3200m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    volumes:
+      - /data/kron/data:/data
+      - /data/kron/secrets:/secrets:ro
+      - /data/kron/public:/public:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        ADDR="$$(cat /public/address.txt)"
+        exec /usr/local/bin/geth \
+          --config=/data/config.toml \
+          --datadir=/data \
+          --networkid=${KRON_CHAIN_ID:-89600} \
+          --state.scheme=path \
+          --gcmode=full \
+          --syncmode=full \
+          --cache=${KRON_GETH_CACHE:-512} \
+          --nodiscover \
+          --maxpeers=10 \
+          --port=30303 \
+          --nat=extip:${KRON_PRIVATE_IP:?KRON_PRIVATE_IP is required} \
+          --netrestrict=${KRON_VPC_CIDR:-172.28.176.0/20} \
+          --mine \
+          --vote \
+          --unlock="$$ADDR" \
+          --miner.etherbase="$$ADDR" \
+          --password=/secrets/password.txt \
+          --blspassword=/secrets/blspassword.txt \
+          --miner.gasprice=1000000000 \
+          --txpool.pricelimit=1000000000 \
+          --verbosity=3

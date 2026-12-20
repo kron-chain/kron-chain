@@ -1,0 +1,80 @@
+name: kron-archive
+
+services:
+  archive-rpc:
+    image: ${KRON_IMAGE_REPO:-ghcr.io/kron-chain/kron-geth}:${KRON_IMAGE_TAG:-kron-v1.8.2}
+    container_name: kron-archive-rpc
+    user: "1000:1000"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 6g
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+    networks:
+      - kron_service_net
+    ports:
+      - "30303:30303/tcp"
+      - "30303:30303/udp"
+      - "127.0.0.1:18545:8545"
+      - "127.0.0.1:18546:8546"
+    volumes:
+      - /data/kron/data:/data
+    command:
+      - --config=/data/config.toml
+      - --datadir=/data
+      - --networkid=${KRON_CHAIN_ID:-89600}
+      - --state.scheme=hash
+      - --gcmode=archive
+      - --history.logs=0
+      - --syncmode=full
+      - --cache=${KRON_ARCHIVE_CACHE:-2048}
+      - --nodiscover
+      - --maxpeers=10
+      - --port=30303
+      - --nat=extip:${KRON_PRIVATE_IP:?KRON_PRIVATE_IP is required}
+      - --netrestrict=${KRON_VPC_CIDR:-172.28.176.0/20},172.31.250.0/24
+      - --miner.gasprice=1000000000
+      - --txpool.pricelimit=1000000000
+      - --rpc.batch-request-limit=20
+      - --http
+      - --http.addr=0.0.0.0
+      - --http.port=8545
+      - --http.vhosts=*
+      - --http.api=eth,net,web3,debug,trace,txpool
+      - --ws
+      - --ws.addr=0.0.0.0
+      - --ws.port=8546
+      - --ws.origins=*
+      - --ws.api=eth,net,web3
+      - --verbosity=3
+
+  rpc-gateway:
+    image: nginx:1.27-alpine
+    container_name: kron-rpc-gateway
+    restart: unless-stopped
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    depends_on:
+      - archive-rpc
+    networks:
+      - kron_service_net
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - ./nginx/rpc-gateway.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/rpc_filter.js:/etc/nginx/njs/rpc_filter.js:ro
+
+networks:
+  kron_service_net:
+    name: kron_service_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
