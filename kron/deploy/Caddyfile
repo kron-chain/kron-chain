@@ -1,37 +1,52 @@
-# KRON Archive & RPC Gateway Caddyfile
-# Active before domain DNS is configured: serves public JSON-RPC over HTTP :80.
-# Overwrites CF-Connecting-IP with the real TCP remote_host so clients cannot
-# spoof headers to bypass Nginx per-IP rate limiting prior to Cloudflare setup.
+# KRON Archive, RPC Gateway & Blockscout Explorer Caddyfile
+# Active before domain DNS is configured:
+# - GET/WebSocket on :80 serves Blockscout Explorer (127.0.0.1:18080)
+# - POST/OPTIONS on /rpc (and backward-compatible POST/OPTIONS on /) serves
+#   public JSON-RPC via Nginx njs allowlist + rate-limit gateway (127.0.0.1:8545)
 :80 {
 	handle /healthz {
 		respond "ok" 200
 	}
 
-	handle {
+	handle /rpc* {
+		rewrite * /
 		reverse_proxy 127.0.0.1:8545 {
 			header_up CF-Connecting-IP {remote_host}
 			header_up X-Real-IP {remote_host}
 		}
 	}
+
+	@jsonrpc_root {
+		method POST OPTIONS
+		path /
+	}
+	handle @jsonrpc_root {
+		reverse_proxy 127.0.0.1:8545 {
+			header_up CF-Connecting-IP {remote_host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:18080
+	}
 }
 
-# Once DNS points to this server, uncomment the blocks below, replace the
-# domains, and run: sudo systemctl reload caddy
+# Once DNS points to kron-archive-1, uncomment below and run: sudo systemctl reload caddy
 #
-# rpc.your-domain.com {
+# rpc.kron.homes {
 # 	@ws {
 # 		header Connection *Upgrade*
 # 		header Upgrade websocket
 # 	}
 # 	reverse_proxy @ws 127.0.0.1:18546
 # 	reverse_proxy 127.0.0.1:8545 {
-# 		# If using DNS-only (gray cloud), keep {remote_host}.
-# 		# If proxied behind Cloudflare (orange cloud) with Cloudflare IP firewall,
-# 		# forward {http.request.header.CF-Connecting-IP} instead.
+# 		# Keep {remote_host} for DNS-only (gray cloud); if behind Cloudflare proxy
+# 		# with Cloudflare IP firewall, forward {http.request.header.CF-Connecting-IP}.
 # 		header_up CF-Connecting-IP {remote_host}
 # 	}
 # }
 #
-# scan.your-domain.com {
-# 	reverse_proxy 127.0.0.1:3000
+# scan.kron.homes {
+# 	reverse_proxy 127.0.0.1:18080
 # }
