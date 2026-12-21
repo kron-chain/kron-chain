@@ -1,30 +1,63 @@
 # KRON Archive, RPC Gateway & Blockscout Explorer Caddyfile
-# Active before domain DNS is configured:
-# - GET/WebSocket on :80 serves Blockscout Explorer (127.0.0.1:18080)
-# - POST/OPTIONS on /rpc (and backward-compatible POST/OPTIONS on /) serves
-#   public JSON-RPC via Nginx njs allowlist + rate-limit gateway (127.0.0.1:8545)
-:80 {
+# Behind Cloudflare Proxy (Orange Cloud), disable TLS-ALPN-01 so Caddy uses
+# Let's Encrypt HTTP-01 on /.well-known/acme-challenge/* over port 80 directly.
+
+(cf_rpc_proxy) {
+	@cloudflare remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+
+	handle @cloudflare {
+		reverse_proxy 127.0.0.1:8545 {
+			header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
+			header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8545 {
+			header_up CF-Connecting-IP {remote_host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
+
+rpc.kron.homes {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+
 	handle /healthz {
 		respond "ok" 200
 	}
 
+	@ws {
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	handle @ws {
+		reverse_proxy 127.0.0.1:18546
+	}
+
 	handle /rpc* {
 		rewrite * /
-		reverse_proxy 127.0.0.1:8545 {
-			header_up CF-Connecting-IP {remote_host}
-			header_up X-Real-IP {remote_host}
+		import cf_rpc_proxy
+	}
+
+	handle {
+		import cf_rpc_proxy
+	}
+}
+
+scan.kron.homes {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
 		}
 	}
 
-	@jsonrpc_root {
-		method POST OPTIONS
-		path /
-	}
-	handle @jsonrpc_root {
-		reverse_proxy 127.0.0.1:8545 {
-			header_up CF-Connecting-IP {remote_host}
-			header_up X-Real-IP {remote_host}
-		}
+	handle /healthz {
+		respond "ok" 200
 	}
 
 	handle {
@@ -32,21 +65,26 @@
 	}
 }
 
-# Once DNS points to kron-archive-1, uncomment below and run: sudo systemctl reload caddy
-#
-# rpc.kron.homes {
-# 	@ws {
-# 		header Connection *Upgrade*
-# 		header Upgrade websocket
-# 	}
-# 	reverse_proxy @ws 127.0.0.1:18546
-# 	reverse_proxy 127.0.0.1:8545 {
-# 		# Keep {remote_host} for DNS-only (gray cloud); if behind Cloudflare proxy
-# 		# with Cloudflare IP firewall, forward {http.request.header.CF-Connecting-IP}.
-# 		header_up CF-Connecting-IP {remote_host}
-# 	}
-# }
-#
-# scan.kron.homes {
-# 	reverse_proxy 127.0.0.1:18080
-# }
+# Fallback for direct IP access over HTTP :80 (non-domain Host headers)
+:80 {
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	handle /rpc* {
+		rewrite * /
+		import cf_rpc_proxy
+	}
+
+	@jsonrpc_root {
+		method POST OPTIONS
+		path /
+	}
+	handle @jsonrpc_root {
+		import cf_rpc_proxy
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:18080
+	}
+}
