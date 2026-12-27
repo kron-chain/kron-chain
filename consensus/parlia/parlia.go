@@ -321,6 +321,9 @@ func New(
 }
 
 func (p *Parlia) IsSystemTransaction(tx *types.Transaction, header *types.Header) (bool, error) {
+	if p.isPurePoA() {
+		return false, nil
+	}
 	if tx.To() == nil || !isToSystemContract(*tx.To()) {
 		return false, nil
 	}
@@ -335,7 +338,7 @@ func (p *Parlia) IsSystemTransaction(tx *types.Transaction, header *types.Header
 }
 
 func (p *Parlia) IsSystemContract(to *common.Address) bool {
-	if to == nil {
+	if p.isPurePoA() || to == nil {
 		return false
 	}
 	return isToSystemContract(*to)
@@ -835,13 +838,12 @@ func (p *Parlia) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 		// 		lorentzEpochLength = 500 && turnLength = 8
 		// 		maxwellEpochLength = 1000 && turnLength = 16
 		// So just select block number like 1200, 2200, 3200, we can always get the right validators from `number - 200`
-		offset := uint64(200)
-		if number == 0 || (number%maxwellEpochLength == offset && (len(headers) > int(params.FullImmutabilityThreshold))) {
+		if cpOffset, ok := p.snapshotCheckpointOffset(number, len(headers)); ok {
 			var (
 				checkpoint    *types.Header
 				blockHash     common.Hash
-				blockInterval = defaultBlockInterval
-				epochLength   = defaultEpochLength
+				blockInterval = cfgBlockInterval(p.config)
+				epochLength   = cfgEpochLength(p.config)
 			)
 			if number == 0 {
 				checkpoint = chain.GetHeaderByNumber(0)
@@ -849,7 +851,7 @@ func (p *Parlia) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 					blockHash = checkpoint.Hash()
 				}
 			} else {
-				checkpoint = chain.GetHeaderByNumber(number - offset)
+				checkpoint = chain.GetHeaderByNumber(number - cpOffset)
 				blockHeader := chain.GetHeaderByNumber(number)
 				if blockHeader != nil {
 					blockHash = blockHeader.Hash()
@@ -861,8 +863,8 @@ func (p *Parlia) snapshot(chain consensus.ChainHeaderReader, number uint64, hash
 						blockInterval = lorentzBlockInterval
 					}
 				}
-				if number > offset { // exclude `number == 200`
-					blockBeforeCheckpoint := chain.GetHeaderByNumber(number - offset - 1)
+				if number > cpOffset { // exclude `number == cpOffset`
+					blockBeforeCheckpoint := chain.GetHeaderByNumber(number - cpOffset - 1)
 					if blockBeforeCheckpoint != nil {
 						if p.chainConfig.IsMaxwell(blockBeforeCheckpoint.Number, blockBeforeCheckpoint.Time) {
 							epochLength = maxwellEpochLength
@@ -1020,7 +1022,7 @@ func (p *Parlia) prepareValidators(chain consensus.ChainHeaderReader, header *ty
 		return nil
 	}
 
-	newValidators, voteAddressMap, err := p.getCurrentValidators(header.ParentHash, new(big.Int).Sub(header.Number, big.NewInt(1)))
+	newValidators, voteAddressMap, err := p.resolveEpochValidators(chain, header)
 	if err != nil {
 		return err
 	}
@@ -1250,7 +1252,7 @@ func (p *Parlia) verifyValidators(chain consensus.ChainHeaderReader, header *typ
 		return nil
 	}
 
-	newValidators, voteAddressMap, err := p.getCurrentValidators(header.ParentHash, new(big.Int).Sub(header.Number, big.NewInt(1)))
+	newValidators, voteAddressMap, err := p.resolveEpochValidators(chain, header)
 	if err != nil {
 		return err
 	}
@@ -1391,6 +1393,9 @@ func (p *Parlia) distributeFinalityReward(chain consensus.ChainHeaderReader, sta
 }
 
 func (p *Parlia) EstimateGasReservedForSystemTxs(chain consensus.ChainHeaderReader, header *types.Header) uint64 {
+	if p.isPurePoA() {
+		return 0
+	}
 	parent := chain.GetHeaderByHash(header.ParentHash)
 	if parent != nil {
 		// Mainnet and Chapel have both passed Feynman. Now, simplify the logic before and during the Feynman hard fork.
@@ -1450,6 +1455,14 @@ func (p *Parlia) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	parent := chain.GetHeaderByHash(header.ParentHash)
 	if parent == nil {
 		return errors.New("parent not found")
+	}
+
+	if p.isPurePoA() {
+		p.settlePurePoAAndBlockReward(state, header)
+		if systemTxs != nil && len(*systemTxs) > 0 {
+			return errors.New("the length of systemTxs do not match")
+		}
+		return nil
 	}
 
 	systemcontracts.TryUpdateBuildInSystemContract(p.chainConfig, header.Number, parent.Time, header.Time, state, false)
@@ -1528,6 +1541,7 @@ func (p *Parlia) Finalize(chain consensus.ChainHeaderReader, header *types.Heade
 	if len(*systemTxs) > 0 {
 		return errors.New("the length of systemTxs do not match")
 	}
+	p.applyBlockReward(state, header)
 	return nil
 }
 
@@ -1561,66 +1575,71 @@ func (p *Parlia) finalizeAndAssemble(chain consensus.ChainHeaderReader, header *
 		return nil, nil, errors.New("parent not found")
 	}
 
-	systemcontracts.TryUpdateBuildInSystemContract(p.chainConfig, header.Number, parent.Time, header.Time, state, false)
+	if p.isPurePoA() {
+		p.settlePurePoAAndBlockReward(state, header)
+	} else {
+		systemcontracts.TryUpdateBuildInSystemContract(p.chainConfig, header.Number, parent.Time, header.Time, state, false)
 
-	if p.chainConfig.IsOnFeynman(header.Number, parent.Time, header.Time) {
-		err := p.initializeFeynmanContract(state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
-		if err != nil {
-			return nil, nil, fmt.Errorf("init feynman contract failed: %v", err)
+		if p.chainConfig.IsOnFeynman(header.Number, parent.Time, header.Time) {
+			err := p.initializeFeynmanContract(state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
+			if err != nil {
+				return nil, nil, fmt.Errorf("init feynman contract failed: %v", err)
+			}
 		}
-	}
 
-	if header.Number.Cmp(common.Big1) == 0 {
-		err := p.initContract(state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
-		if err != nil {
-			return nil, nil, errors.New("init contract failed")
+		if header.Number.Cmp(common.Big1) == 0 {
+			err := p.initContract(state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
+			if err != nil {
+				return nil, nil, errors.New("init contract failed")
+			}
 		}
-	}
-	if header.Difficulty.Cmp(diffInTurn) != 0 {
-		number := header.Number.Uint64()
-		snap, err := p.snapshot(chain, number-1, header.ParentHash, nil)
-		if err != nil {
-			return nil, nil, err
-		}
-		spoiledVal := snap.inturnValidator()
-		signedRecently := false
-		if p.chainConfig.IsPlato(header.Number) {
-			signedRecently = snap.SignRecently(spoiledVal)
-		} else {
-			for _, recent := range snap.Recents {
-				if recent == spoiledVal {
-					signedRecently = true
-					break
+		if header.Difficulty.Cmp(diffInTurn) != 0 {
+			number := header.Number.Uint64()
+			snap, err := p.snapshot(chain, number-1, header.ParentHash, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			spoiledVal := snap.inturnValidator()
+			signedRecently := false
+			if p.chainConfig.IsPlato(header.Number) {
+				signedRecently = snap.SignRecently(spoiledVal)
+			} else {
+				for _, recent := range snap.Recents {
+					if recent == spoiledVal {
+						signedRecently = true
+						break
+					}
+				}
+			}
+			if !signedRecently {
+				err = p.slash(spoiledVal, state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
+				if err != nil {
+					log.Error("slash validator failed", "block hash", header.Hash(), "address", spoiledVal)
 				}
 			}
 		}
-		if !signedRecently {
-			err = p.slash(spoiledVal, state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
-			if err != nil {
-				log.Error("slash validator failed", "block hash", header.Hash(), "address", spoiledVal)
-			}
-		}
-	}
 
-	err := p.distributeIncoming(header.Coinbase, state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if p.chainConfig.IsPlato(header.Number) {
-		if err := p.distributeFinalityReward(chain, state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer); err != nil {
+		err := p.distributeIncoming(header.Coinbase, state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer)
+		if err != nil {
 			return nil, nil, err
 		}
-	}
 
-	// update validators every day
-	if p.chainConfig.IsFeynman(header.Number, header.Time) && isBreatheBlock(parent.Time, header.Time) {
-		// we should avoid update validators in the Feynman upgrade block
-		if !p.chainConfig.IsOnFeynman(header.Number, parent.Time, header.Time) {
-			if err := p.updateValidatorSetV2(state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer); err != nil {
+		if p.chainConfig.IsPlato(header.Number) {
+			if err := p.distributeFinalityReward(chain, state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer); err != nil {
 				return nil, nil, err
 			}
 		}
+
+		// update validators every day
+		if p.chainConfig.IsFeynman(header.Number, header.Time) && isBreatheBlock(parent.Time, header.Time) {
+			// we should avoid update validators in the Feynman upgrade block
+			if !p.chainConfig.IsOnFeynman(header.Number, parent.Time, header.Time) {
+				if err := p.updateValidatorSetV2(state, header, cx, &body.Transactions, &receipts, nil, &header.GasUsed, mode, tracer); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		p.applyBlockReward(state, header)
 	}
 
 	// should not happen. Once happen, stop the node is better than broadcast the block
@@ -2441,32 +2460,115 @@ func (p *Parlia) backOffTime(snap *Snapshot, parent, header *types.Header, val c
 
 // BlockInterval returns number of blocks in one epoch for the given header
 func (p *Parlia) epochLength(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header) (uint64, error) {
+	baseEpoch := cfgEpochLength(p.config)
 	if header == nil {
-		return defaultEpochLength, errUnknownBlock
+		return baseEpoch, errUnknownBlock
 	}
 	if header.Number.Uint64() == 0 {
-		return defaultEpochLength, nil
+		return baseEpoch, nil
 	}
 	snap, err := p.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, parents)
 	if err != nil {
-		return defaultEpochLength, err
+		return baseEpoch, err
 	}
 	return snap.EpochLength, nil
 }
 
 // BlockInterval returns the block interval in milliseconds for the given header
 func (p *Parlia) BlockInterval(chain consensus.ChainHeaderReader, header *types.Header) (uint64, error) {
+	baseInterval := cfgBlockInterval(p.config)
 	if header == nil {
-		return defaultBlockInterval, errUnknownBlock
+		return baseInterval, errUnknownBlock
 	}
 	if header.Number.Uint64() == 0 {
-		return defaultBlockInterval, nil
+		return baseInterval, nil
 	}
 	snap, err := p.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
 	if err != nil {
-		return defaultBlockInterval, err
+		return baseInterval, err
 	}
 	return snap.BlockInterval, nil
+}
+
+func cfgEpochLength(cfg *params.ParliaConfig) uint64 {
+	if cfg != nil && cfg.Epoch > 0 {
+		return cfg.Epoch
+	}
+	return defaultEpochLength
+}
+
+func cfgBlockInterval(cfg *params.ParliaConfig) uint64 {
+	if cfg != nil && cfg.Period > 0 {
+		return cfg.Period * 1000
+	}
+	return defaultBlockInterval
+}
+
+func (p *Parlia) isPurePoA() bool {
+	return p.config != nil && p.config.PurePoA
+}
+
+func (p *Parlia) snapshotCheckpointOffset(number uint64, headersLen int) (uint64, bool) {
+	if number == 0 {
+		return 0, true
+	}
+	if headersLen <= int(params.FullImmutabilityThreshold) {
+		return 0, false
+	}
+	if p.isPurePoA() {
+		epochLen := cfgEpochLength(p.config)
+		if number > epochLen && number%epochLen == 0 {
+			return epochLen, true
+		}
+		return 0, false
+	}
+	const offset = uint64(200)
+	if number%maxwellEpochLength == offset {
+		return offset, true
+	}
+	return 0, false
+}
+
+func (p *Parlia) resolveEpochValidators(chain consensus.ChainHeaderReader, header *types.Header) ([]common.Address, map[common.Address]*types.BLSPublicKey, error) {
+	if !p.isPurePoA() {
+		return p.getCurrentValidators(header.ParentHash, new(big.Int).Sub(header.Number, big.NewInt(1)))
+	}
+	snap, err := p.snapshot(chain, header.Number.Uint64()-1, header.ParentHash, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	vals := snap.validators()
+	voteMap := make(map[common.Address]*types.BLSPublicKey, len(vals))
+	for _, v := range vals {
+		blsKey := snap.Validators[v].VoteAddress
+		voteMap[v] = &blsKey
+	}
+	return vals, voteMap, nil
+}
+
+func (p *Parlia) applyBlockReward(state vm.StateDB, header *types.Header) {
+	if p.config == nil || p.config.BlockReward == nil {
+		return
+	}
+	rewardBig := (*big.Int)(p.config.BlockReward)
+	if rewardBig.Sign() <= 0 {
+		return
+	}
+	reward, overflow := uint256.FromBig(rewardBig)
+	if overflow {
+		return
+	}
+	state.AddBalance(header.Coinbase, reward, tracing.BalanceIncreaseRewardMineBlock)
+}
+
+func (p *Parlia) settlePurePoAAndBlockReward(state vm.StateDB, header *types.Header) {
+	// Copy before zeroing because StateDB.GetBalance returns a mutable pointer.
+	if fee := state.GetBalance(consensus.SystemAddress); fee.Cmp(common.U2560) > 0 {
+		feeCopy := new(uint256.Int).Set(fee)
+		state.SetBalance(consensus.SystemAddress, common.U2560, tracing.BalanceDecreaseBSCDistributeReward)
+		state.AddBalance(header.Coinbase, feeCopy, tracing.BalanceIncreaseBSCDistributeReward)
+	}
+	p.applyBlockReward(state, header)
 }
 
 func (p *Parlia) NextProposalBlock(chain consensus.ChainHeaderReader, header *types.Header, proposer common.Address) (uint64, uint64, error) {
